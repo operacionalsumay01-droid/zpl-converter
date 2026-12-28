@@ -4,9 +4,63 @@ import JSZip from 'jszip'
 import jsPDF from 'jspdf'
 import logo from './assets/logo.png'
 import { XMLParser } from 'fast-xml-parser'
+import { supabase } from './supabase'
 
-function App() {
+function App({ perfil, empresaId, empresa, usuario }) {
 
+    function abrirModulo(id) {
+    setLabels([])
+    setDadosXML(null)
+    setVolumesPreview([])
+    setTransportadoraEditada('')
+    setVolumesEditados('')
+
+    if (id === 'etiquetas') {
+      setTipoEtiqueta('xml')
+    }
+
+    if (id === 'shopee') {
+      setTipoEtiqueta('zpl')
+    }
+
+    setModuloAtual(id)
+  }
+
+  const [moduloAtual, setModuloAtual] = useState('inicio')
+    const modulos = [
+    {
+      id: 'cadastro',
+      titulo: 'Cadastro XML',
+      descricao: 'Importar XML e cadastrar notas fiscais.',
+      icone: '📄',
+      perfis: ['admin', 'cadastro_xml']
+    },
+    {
+      id: 'etiquetas',
+      titulo: 'Etiquetas',
+      descricao: 'Bipar notas, conferir volumes e imprimir etiquetas.',
+      icone: '🏷️',
+      perfis: ['admin', 'etiquetas']
+    },
+    {
+      id: 'shopee',
+      titulo: 'Conversor Shopee',
+      descricao: 'Converter arquivos ZPL/TXT em PDF.',
+      icone: '📦',
+      perfis: ['admin', 'etiquetas']
+    },
+    {
+      id: 'usuarios',
+      titulo: 'Usuários',
+      descricao: 'Gerenciar usuários e permissões.',
+      icone: '👥',
+      perfis: ['admin']
+    }
+  ]
+
+  const modulosPermitidos = modulos.filter(
+    modulo => modulo.perfis.includes(perfil)
+  )
   const [labels, setLabels] = useState([])
   const [loading, setLoading] = useState(false)
   const [tipoEtiqueta, setTipoEtiqueta] =
@@ -21,6 +75,280 @@ function App() {
   const [volumesEditados,
   setVolumesEditados] =
   useState('')
+  const [chaveBipada, setChaveBipada] = useState('')
+  const [notaEncontrada, setNotaEncontrada] = useState(null)
+  const [erroBipagem, setErroBipagem] = useState('')
+  const [consultandoNota, setConsultandoNota] = useState(false)
+  const [importandoXML, setImportandoXML] = useState(false)
+  const [resultadoImportacao, setResultadoImportacao] = useState(null)
+  const [salvandoNota, setSalvandoNota] = useState(false)
+  const [mensagemSalvamento, setMensagemSalvamento] = useState('')
+
+  async function consultarNota() {
+  const chave = chaveBipada.replace(/\D/g, '')
+
+  setErroBipagem('')
+  setNotaEncontrada(null)
+  setMensagemSalvamento('')
+  setVolumesPreview([])
+
+  if (chave.length !== 44) {
+    setErroBipagem(
+      'A chave de acesso deve conter exatamente 44 dígitos.'
+    )
+    return
+  }
+
+  if (!empresaId) {
+    setErroBipagem(
+      'Não foi possível identificar a empresa.'
+    )
+    return
+  }
+
+  try {
+    setConsultandoNota(true)
+
+    const { data, error } = await supabase
+      .from('notas_fiscais')
+      .select(`
+        id,
+        chave_acesso,
+        emitente,
+        numero_nota,
+        destinatario,
+        bairro,
+        cidade,
+        uf,
+        transportadora,
+        quantidade_volumes,
+        numero_pedido,
+        status,
+        updated_at
+      `)
+      .eq('empresa_id', empresaId)
+      .eq('chave_acesso', chave)
+      .maybeSingle()
+
+    if (error) {
+      throw error
+    }
+
+    if (!data) {
+      setErroBipagem(
+        'Nota fiscal não encontrada na base de dados.'
+      )
+      return
+    }
+
+    if (data.status === 'cancelada') {
+      setErroBipagem(
+        'Esta nota fiscal está cancelada e não pode gerar etiquetas.'
+      )
+      return
+    }
+
+    setNotaEncontrada(data)
+    setTransportadoraEditada(data.transportadora || '')
+    setVolumesEditados(String(data.quantidade_volumes || 1))
+    const dadosDaNota = {
+      emitente: data.emitente || '',
+      destinatario: data.destinatario || '',
+      pedido: data.numero_pedido || '',
+      bairro: data.bairro || '',
+      cidade: data.cidade || '',
+      uf: data.uf || '',
+      transportadora: data.transportadora || '',
+      volumes: Number(data.quantidade_volumes || 1),
+      nota: data.numero_nota || ''
+    }
+
+    setDadosXML(dadosDaNota)
+    setVolumesPreview(
+      Array.from(
+        { length: dadosDaNota.volumes },
+        (_, indice) => ({
+          ...dadosDaNota,
+          volumeAtual: indice + 1
+        })
+      )
+    )
+
+  } catch (error) {
+    console.error('Erro ao consultar nota:', error)
+
+    setErroBipagem(
+      'Não foi possível consultar a nota. Verifique a conexão e tente novamente.'
+    )
+
+  } finally {
+    setConsultandoNota(false)
+  }
+}
+
+  async function processarArquivosXML(arquivos) {
+    if (!empresaId || !usuario?.id) {
+      setResultadoImportacao({
+        cadastradas: 0,
+        duplicadas: 0,
+        invalidas: 0,
+        ignoradas: 0,
+        erros: ['Não foi possível identificar a empresa ou o usuário autenticado.']
+      })
+      return
+    }
+
+    setImportandoXML(true)
+    setResultadoImportacao(null)
+
+    const resultado = {
+      cadastradas: 0,
+      duplicadas: 0,
+      invalidas: 0,
+      ignoradas: 0,
+      erros: []
+    }
+
+    try {
+      const xmlsParaProcessar = []
+
+      for (const arquivo of arquivos) {
+        const nome = arquivo.name || 'arquivo sem nome'
+
+        if (nome.toLowerCase().endsWith('.xml')) {
+          xmlsParaProcessar.push({
+            nome,
+            lerTexto: () => arquivo.text()
+          })
+          continue
+        }
+
+        if (nome.toLowerCase().endsWith('.zip')) {
+          try {
+            const zip = await JSZip.loadAsync(arquivo)
+            const entradas = Object.values(zip.files)
+
+            for (const entrada of entradas) {
+              if (entrada.dir) continue
+
+              if (entrada.name.toLowerCase().endsWith('.xml')) {
+                xmlsParaProcessar.push({
+                  nome: entrada.name,
+                  lerTexto: () => entrada.async('string')
+                })
+              } else {
+                resultado.ignoradas++
+              }
+            }
+          } catch (error) {
+            resultado.erros.push(`${nome}: não foi possível abrir o ZIP.`)
+          }
+          continue
+        }
+
+        resultado.ignoradas++
+      }
+
+      if (xmlsParaProcessar.length === 0) {
+        resultado.erros.push('Nenhum arquivo XML foi encontrado nos arquivos selecionados.')
+      }
+
+      const parser = new XMLParser({
+        ignoreAttributes: false,
+        attributeNamePrefix: '@_'
+      })
+
+      for (const arquivoXML of xmlsParaProcessar) {
+        try {
+          const textoXML = await arquivoXML.lerTexto()
+          const documento = parser.parse(textoXML)
+          const nfe = documento.nfeProc?.NFe || documento.NFe
+          const infNFe = nfe?.infNFe
+
+          if (!infNFe) {
+            throw new Error('O arquivo não contém uma estrutura de NF-e reconhecida.')
+          }
+
+          const chaveInformada =
+            infNFe['@_Id'] ||
+            documento.nfeProc?.protNFe?.infProt?.chNFe ||
+            documento.protNFe?.infProt?.chNFe ||
+            ''
+
+          const chaveAcesso = String(chaveInformada).replace(/^NFe/i, '').replace(/\D/g, '')
+
+          if (chaveAcesso.length !== 44) {
+            throw new Error('Não foi possível identificar uma chave de acesso válida de 44 dígitos.')
+          }
+
+          const endereco = infNFe.dest?.enderDest || {}
+          const detalhes = Array.isArray(infNFe.det)
+            ? infNFe.det
+            : (infNFe.det ? [infNFe.det] : [])
+          const itemComPedido = detalhes.find(item => item?.prod?.xPed)
+          const volumesXML = Number(infNFe.transp?.vol?.qVol || 1)
+          const quantidadeVolumes = Number.isInteger(volumesXML) && volumesXML > 0
+            ? volumesXML
+            : 1
+
+          const registro = {
+            empresa_id: empresaId,
+            chave_acesso: chaveAcesso,
+            emitente: infNFe.emit?.xNome || null,
+            numero_nota: infNFe.ide?.nNF ? String(infNFe.ide.nNF) : null,
+            destinatario: infNFe.dest?.xNome || null,
+            bairro: endereco.xBairro || null,
+            cidade: endereco.xMun || null,
+            uf: endereco.UF || null,
+            transportadora: infNFe.transp?.transporta?.xNome || null,
+            quantidade_volumes: quantidadeVolumes,
+            numero_pedido: itemComPedido?.prod?.xPed || null,
+            status: 'cadastrada',
+            created_by: usuario.id
+          }
+
+          const { data: notaExistente, error: erroConsulta } = await supabase
+            .from('notas_fiscais')
+            .select('id')
+            .eq('empresa_id', empresaId)
+            .eq('chave_acesso', chaveAcesso)
+            .maybeSingle()
+
+          if (erroConsulta) {
+            throw new Error(`Falha ao verificar duplicidade: ${erroConsulta.message}`)
+          }
+
+          if (notaExistente) {
+            resultado.duplicadas++
+            continue
+          }
+
+          const { error: erroInsercao } = await supabase
+            .from('notas_fiscais')
+            .insert(registro)
+
+          if (erroInsercao) {
+            if (erroInsercao.code === '23505') {
+              resultado.duplicadas++
+            } else {
+              throw new Error(erroInsercao.message)
+            }
+          } else {
+            resultado.cadastradas++
+          }
+        } catch (error) {
+          resultado.invalidas++
+          resultado.erros.push(`${arquivoXML.nome}: ${error.message || 'não foi possível processar o XML.'}`)
+        }
+      }
+    } catch (error) {
+      console.error('Erro na importação dos XMLs:', error)
+      resultado.erros.push('Ocorreu um erro inesperado durante a importação.')
+    } finally {
+      setResultadoImportacao(resultado)
+      setImportandoXML(false)
+    }
+  }
 
   async function renderZPL(zplText) {
 
@@ -346,33 +674,104 @@ function limitarTexto(texto, limite) {
     .join(' ')
 }
 
-function atualizarEtiqueta() {
+async function salvarAlteracoesNota() {
+  if (!notaEncontrada) return
 
-  const novosVolumes = []
+  const transportadora = transportadoraEditada.trim()
+  const quantidade = Number(volumesEditados)
 
-  for (
-    let i = 1;
-    i <= Number(volumesEditados);
-    i++
-  ) {
-
-    novosVolumes.push({
-
-      ...dadosXML,
-
-      transportadora:
-        transportadoraEditada,
-
-      volumes:
-        Number(volumesEditados),
-
-      volumeAtual: i
-    })
+  if (!transportadora) {
+    setErroBipagem('Informe a transportadora.')
+    return
   }
 
-  setVolumesPreview(
-    novosVolumes
-  )
+  if (!Number.isInteger(quantidade) || quantidade < 1 || quantidade > 999) {
+    setErroBipagem('A quantidade de volumes deve ser um número inteiro entre 1 e 999.')
+    return
+  }
+
+  setErroBipagem('')
+  setSalvandoNota(true)
+  setMensagemSalvamento('')
+
+  try {
+    let consulta = supabase
+      .from('notas_fiscais')
+      .update({
+        transportadora,
+        quantidade_volumes: quantidade
+      })
+      .eq('id', notaEncontrada.id)
+      .eq('empresa_id', empresaId)
+
+    // Evita sobrescrever alterações feitas por outro operador desde a consulta.
+    if (notaEncontrada.updated_at) {
+      consulta = consulta.eq('updated_at', notaEncontrada.updated_at)
+    }
+
+    const { data, error } = await consulta
+      .select(`
+        id,
+        chave_acesso,
+        emitente,
+        numero_nota,
+        destinatario,
+        bairro,
+        cidade,
+        uf,
+        transportadora,
+        quantidade_volumes,
+        numero_pedido,
+        status,
+        updated_at
+      `)
+      .maybeSingle()
+
+    if (error) throw error
+
+    if (!data) {
+      setErroBipagem('Esta nota foi alterada por outro operador ou não está mais disponível. Consulte a nota novamente antes de salvar.')
+      return
+    }
+
+    setNotaEncontrada(data)
+
+    const dadosAtualizados = {
+      emitente: data.emitente || '',
+      destinatario: data.destinatario || '',
+      pedido: data.numero_pedido || '',
+      bairro: data.bairro || '',
+      cidade: data.cidade || '',
+      uf: data.uf || '',
+      transportadora: data.transportadora || '',
+      volumes: Number(data.quantidade_volumes || 1),
+      nota: data.numero_nota || ''
+    }
+
+    setDadosXML(dadosAtualizados)
+
+    const novosVolumes = Array.from(
+      { length: dadosAtualizados.volumes },
+      (_, indice) => ({
+        ...dadosAtualizados,
+        volumeAtual: indice + 1
+      })
+    )
+
+    setVolumesPreview(novosVolumes)
+    setTransportadoraEditada(data.transportadora || '')
+    setVolumesEditados(String(data.quantidade_volumes || 1))
+    setMensagemSalvamento('Alterações salvas com sucesso.')
+  } catch (error) {
+    console.error('Erro ao salvar conferência:', error)
+    setErroBipagem(
+      error.code === 'P0001'
+        ? 'Seu perfil não tem permissão para alterar estes dados.'
+        : `Não foi possível salvar as alterações: ${error.message || 'erro desconhecido.'}`
+    )
+  } finally {
+    setSalvandoNota(false)
+  }
 }
 
 function downloadXMLPDF() {
@@ -563,6 +962,16 @@ pdf.text(
   })
 
   pdf.save('etiquetas-volumes.pdf')
+
+  // Limpa a consulta para preparar a próxima bipagem.
+  setChaveBipada('')
+  setNotaEncontrada(null)
+  setErroBipagem('')
+  setDadosXML(null)
+  setVolumesPreview([])
+  setTransportadoraEditada('')
+  setVolumesEditados('')
+  setMensagemSalvamento('')
 }
 
   const {
@@ -584,27 +993,564 @@ pdf.text(
 }
   })
 
-  return (
-    <div
-      style={{
+  const {
+    getRootProps: getXMLRootProps,
+    getInputProps: getXMLInputProps,
+    isDragActive: isXMLDragActive
+  } = useDropzone({
+    onDrop: processarArquivosXML,
+    multiple: true,
+    accept: {
+      'text/xml': ['.xml'],
+      'application/xml': ['.xml'],
+      'application/zip': ['.zip'],
+      'application/x-zip-compressed': ['.zip']
+    }
+  })
+
+    if (moduloAtual === 'inicio') {
+    return (
+      <div style={{
         minHeight: '100vh',
         backgroundColor: '#f4f6f8',
-        padding: '5px',
-        display: 'flex',
-flexDirection: 'column',
-alignItems: 'center',
+        padding: '30px',
         fontFamily: 'Arial'
+      }}>
+
+        <div style={{
+          maxWidth: '1100px',
+          margin: '0 auto'
+        }}>
+
+          <img
+            src={logo}
+            alt="Sumay"
+            style={{ width: '280px', maxWidth: '100%' }}
+          />
+
+          <h1>Painel principal</h1>
+
+          <p>
+            Empresa: <b>{empresa?.razao_social}</b>
+          </p>
+
+          <p>
+            Perfil: <b>{perfil}</b>
+          </p>
+
+          <h2 style={{ marginTop: '35px' }}>
+            Selecione um módulo
+          </h2>
+
+          <div style={{
+            display: 'grid',
+            gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))',
+            gap: '20px',
+            marginTop: '20px'
+          }}>
+
+            {modulosPermitidos.map(modulo => (
+              <button
+                key={modulo.id}
+                onClick={() => abrirModulo(modulo.id)}
+                style={{
+                  backgroundColor: '#fff',
+                  border: '1px solid #ddd',
+                  borderRadius: '12px',
+                  padding: '25px',
+                  textAlign: 'left',
+                  cursor: 'pointer',
+                  minHeight: '150px'
+                }}
+              >
+                <div style={{ fontSize: '32px' }}>
+                  {modulo.icone}
+                </div>
+
+                <h3>{modulo.titulo}</h3>
+
+                <p style={{ color: '#666' }}>
+                  {modulo.descricao}
+                </p>
+              </button>
+            ))}
+
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+    // MÓDULO ETIQUETAS
+  if (moduloAtual === 'etiquetas') {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        backgroundColor: '#f4f6f8',
+        padding: '14px 18px',
+        fontFamily: 'Arial'
+      }}>
+
+        <div style={{
+          maxWidth: '1050px',
+          margin: '0 auto'
+        }}>
+
+          <button
+            onClick={() => setModuloAtual('inicio')}
+            style={estiloBotaoVoltar}
+          >
+            ← Voltar ao painel
+          </button>
+
+          <h1 style={{ margin: '0 0 8px', lineHeight: '1.2' }}>Etiquetas</h1>
+
+          <p style={{ margin: '0 0 12px' }}>
+            Bipagem e conferência de notas fiscais.
+          </p>
+
+          <div style={{
+            backgroundColor: '#fff',
+            padding: '18px 22px',
+            borderRadius: '12px',
+            marginTop: '12px'
+          }}>
+
+            <h2 style={{ margin: '0 0 5px', fontSize: '22px' }}>Bipagem da Nota Fiscal</h2>
+
+            <p style={{ margin: '0 0 10px' }}>
+              Bipe ou digite a chave de acesso da NF-e.
+            </p>
+
+              <input
+  type="text"
+  value={chaveBipada}
+  onChange={(e) => {
+    setChaveBipada(
+      e.target.value.replace(/\D/g, '').slice(0, 44)
+    )
+    setErroBipagem('')
+    setNotaEncontrada(null)
+    setMensagemSalvamento('')
+    setVolumesPreview([])
+  }}
+  onKeyDown={(e) => {
+    if (e.key === 'Enter') {
+      consultarNota()
+    }
+  }}
+  placeholder="Digite ou bipe a chave de acesso"
+  maxLength={44}
+  disabled={consultandoNota}
+  autoFocus
+  style={{
+    display: 'block',
+    width: '100%',
+    maxWidth: '620px',
+    margin: '0 auto',
+    boxSizing: 'border-box',
+    padding: '11px 14px',
+    fontSize: '18px',
+    textAlign: 'center',
+    letterSpacing: '0.4px',
+    border: '1px solid #ccc',
+    borderRadius: '8px'
+  }}
+/>
+
+<p style={{ color: '#666', margin: '5px 0 7px', fontSize: '14px' }}>
+  {chaveBipada.length}/44 dígitos
+</p>
+
+<button
+  onClick={consultarNota}
+  disabled={consultandoNota}
+  style={{
+    backgroundColor: '#007bff',
+    color: '#fff',
+    border: 'none',
+    padding: '10px 22px',
+    borderRadius: '8px',
+    cursor: consultandoNota ? 'wait' : 'pointer',
+    fontSize: '15px',
+    marginTop: '5px'
+  }}
+>
+  {consultandoNota ? 'Consultando...' : 'Consultar Nota'}
+</button>
+
+{erroBipagem && (
+  <p style={{
+    color: '#dc3545',
+    fontWeight: 'bold',
+    marginTop: '15px'
+  }}>
+    {erroBipagem}
+  </p>
+)}
+
+{notaEncontrada && (
+  <div style={{
+    marginTop: '14px',
+    padding: '14px 18px',
+    backgroundColor: '#eaf7ee',
+    border: '1px solid #b7dfc2',
+    borderRadius: '8px',
+    textAlign: 'left'
+  }}>
+    <h3 style={{ color: '#218838', margin: '0 0 8px' }}>
+      Nota encontrada!
+    </h3>
+
+    <div style={{
+      display: 'grid',
+      gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))',
+      columnGap: '22px',
+      rowGap: '3px',
+      lineHeight: 1.35
+    }}>
+      <p style={{ margin: 0 }}><b>Emitente:</b> {notaEncontrada.emitente || 'Não informado'}</p>
+      <p style={{ margin: 0 }}><b>NF:</b> {notaEncontrada.numero_nota}</p>
+      <p style={{ margin: 0 }}><b>Destinatário:</b> {notaEncontrada.destinatario}</p>
+      <p style={{ margin: 0 }}><b>Pedido:</b> {notaEncontrada.numero_pedido || 'Não informado'}</p>
+      <p style={{ margin: 0 }}><b>Bairro:</b> {notaEncontrada.bairro}</p>
+      <p style={{ margin: 0 }}><b>Cidade:</b> {notaEncontrada.cidade} - {notaEncontrada.uf}</p>
+      <p style={{ margin: 0 }}><b>Status:</b> {notaEncontrada.status}</p>
+    </div>
+
+    <div style={{
+      marginTop: '12px',
+      paddingTop: '11px',
+      borderTop: '1px solid #c9dfd0'
+    }}>
+      <h3 style={{ margin: '0 0 10px' }}>Conferência da nota</h3>
+
+      <div style={{
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'end',
+        gap: '12px 18px'
+      }}>
+        <div style={{ flex: '1 1 360px', minWidth: 0 }}>
+          <label style={{ display: 'block', fontWeight: 'bold', marginBottom: '4px' }}>
+            Transportadora
+          </label>
+          <input
+            type="text"
+            value={transportadoraEditada}
+            onChange={(e) => {
+              setTransportadoraEditada(e.target.value)
+              setMensagemSalvamento('')
+            }}
+            disabled={salvandoNota}
+            style={{
+              width: '100%',
+              boxSizing: 'border-box',
+              padding: '9px 10px',
+              fontSize: '15px',
+              border: '1px solid #bbb',
+              borderRadius: '7px'
+            }}
+          />
+        </div>
+
+        <div style={{ flex: '0 1 170px' }}>
+          <label style={{ display: 'block', fontWeight: 'bold', marginBottom: '4px' }}>
+            Quantidade de volumes
+          </label>
+          <input
+            type="number"
+            min="1"
+            max="999"
+            step="1"
+            value={volumesEditados}
+            onChange={(e) => {
+              setVolumesEditados(e.target.value)
+              setMensagemSalvamento('')
+            }}
+            disabled={salvandoNota}
+            style={{
+              width: '100%',
+              boxSizing: 'border-box',
+              padding: '9px 10px',
+              fontSize: '15px',
+              border: '1px solid #bbb',
+              borderRadius: '7px'
+            }}
+          />
+        </div>
+      </div>
+
+      <div style={{
+        marginTop: '14px',
+        display: 'flex',
+        justifyContent: 'center',
+        alignItems: 'center',
+        gap: '12px',
+        flexWrap: 'wrap'
+      }}>
+        <button
+          onClick={salvarAlteracoesNota}
+          disabled={salvandoNota}
+          style={{
+            backgroundColor: '#007bff',
+            color: '#fff',
+            border: 'none',
+            padding: '10px 18px',
+            borderRadius: '8px',
+            cursor: salvandoNota ? 'wait' : 'pointer',
+            fontSize: '15px',
+            fontWeight: 'bold'
+          }}
+        >
+          {salvandoNota ? 'Salvando...' : 'Salvar alterações'}
+        </button>
+
+        {notaEncontrada && (() => {
+          const existemAlteracoesNaoSalvas =
+            transportadoraEditada.trim() !== (notaEncontrada.transportadora || '').trim() ||
+            !Number.isInteger(Number(volumesEditados)) ||
+            Number(volumesEditados) < 1 ||
+            Number(volumesEditados) > 999 ||
+            Number(volumesEditados) !== Number(notaEncontrada.quantidade_volumes || 1)
+
+          const pdfBloqueado = salvandoNota || existemAlteracoesNaoSalvas || volumesPreview.length === 0
+
+          return (
+            <button
+              onClick={downloadXMLPDF}
+              disabled={pdfBloqueado}
+              style={{
+                backgroundColor: pdfBloqueado ? '#9ca3af' : '#28a745',
+                color: '#fff',
+                border: 'none',
+                padding: '10px 18px',
+                borderRadius: '8px',
+                cursor: pdfBloqueado ? 'not-allowed' : 'pointer',
+                fontSize: '15px',
+                fontWeight: 'bold'
+              }}
+            >
+              Gerar PDF das etiquetas
+            </button>
+          )
+        })()}
+      </div>
+
+      {notaEncontrada && (
+        <p style={{ textAlign: 'center', fontWeight: 'bold', margin: '8px 0 0' }}>
+          {volumesPreview.length} etiqueta(s) pronta(s) para gerar.
+        </p>
+      )}
+
+      {notaEncontrada && (() => {
+        const existemAlteracoesNaoSalvas =
+          transportadoraEditada.trim() !== (notaEncontrada.transportadora || '').trim() ||
+          !Number.isInteger(Number(volumesEditados)) ||
+          Number(volumesEditados) < 1 ||
+          Number(volumesEditados) > 999 ||
+          Number(volumesEditados) !== Number(notaEncontrada.quantidade_volumes || 1)
+
+        return existemAlteracoesNaoSalvas ? (
+          <p style={{ color: '#9a6700', fontSize: '13px', textAlign: 'center', margin: '8px 0 0' }}>
+            Salve as alterações de transportadora ou volumes para liberar a geração do PDF.
+          </p>
+        ) : null
+      })()}
+
+      {mensagemSalvamento && (
+        <p style={{ color: '#218838', fontWeight: 'bold', marginTop: '12px', textAlign: 'center' }}>
+          {mensagemSalvamento}
+        </p>
+      )}
+    </div>
+  </div>
+)}
+
+          </div>
+
+        </div>
+      </div>
+    )
+  }
+
+  // MÓDULO CADASTRO XML
+  if (moduloAtual === 'cadastro') {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        backgroundColor: '#f4f6f8',
+        padding: '30px',
+        fontFamily: 'Arial'
+      }}>
+
+        <div style={{
+          width: '100%',
+          maxWidth: '1000px',
+          margin: '0 auto'
+        }}>
+          <div style={{ textAlign: 'left' }}>
+            <button
+              onClick={() => setModuloAtual('inicio')}
+              style={estiloBotaoVoltar}
+            >
+              ← Voltar ao painel
+            </button>
+          </div>
+
+          <h1 style={{ textAlign: 'center', marginTop: '28px', marginBottom: '8px' }}>
+            Cadastro XML
+          </h1>
+
+          <p style={{ textAlign: 'center', marginTop: 0 }}>
+            Importe uma ou várias notas fiscais. Arquivos que não sejam XML serão ignorados.
+          </p>
+
+          <div
+          {...getXMLRootProps()}
+          style={{
+            width: '100%',
+            maxWidth: '850px',
+            boxSizing: 'border-box',
+            margin: '30px auto 0',
+            padding: '45px 25px',
+            border: '2px dashed #007bff',
+            borderRadius: '12px',
+            backgroundColor: '#fff',
+            textAlign: 'center',
+            cursor: importandoXML ? 'wait' : 'pointer',
+            opacity: importandoXML ? 0.65 : 1
+          }}
+        >
+          <input {...getXMLInputProps()} disabled={importandoXML} />
+          <div style={{ fontSize: '38px', marginBottom: '10px' }}>📄</div>
+          <h3>
+            {isXMLDragActive
+              ? 'Solte os arquivos aqui'
+              : 'Arraste os XMLs ou arquivos ZIP para cá'}
+          </h3>
+          <p style={{ color: '#666' }}>
+            Ou clique para selecionar vários arquivos XML e ZIP.
+          </p>
+          <p style={{ color: '#666', fontSize: '14px' }}>
+            Dentro dos ZIPs, somente arquivos com extensão .xml serão processados.
+          </p>
+        </div>
+
+        {importandoXML && (
+          <p style={{ marginTop: '20px', fontWeight: 'bold', textAlign: 'center' }}>
+            Processando arquivos e cadastrando notas. Aguarde...
+          </p>
+        )}
+
+        {resultadoImportacao && (
+          <div style={{
+            width: '100%',
+            maxWidth: '850px',
+            boxSizing: 'border-box',
+            margin: '25px auto 0',
+            padding: '22px',
+            backgroundColor: '#fff',
+            border: '1px solid #ddd',
+            borderRadius: '12px',
+            textAlign: 'left'
+          }}>
+            <h2 style={{ marginTop: 0 }}>Resultado da importação</h2>
+            <div style={{
+              display: 'grid',
+              gridTemplateColumns: 'repeat(auto-fit, minmax(150px, 1fr))',
+              gap: '12px'
+            }}>
+              <div><b style={{ color: '#218838', fontSize: '24px' }}>{resultadoImportacao.cadastradas}</b><br />Notas cadastradas</div>
+              <div><b style={{ color: '#b7791f', fontSize: '24px' }}>{resultadoImportacao.duplicadas}</b><br />Duplicadas</div>
+              <div><b style={{ color: '#dc3545', fontSize: '24px' }}>{resultadoImportacao.invalidas}</b><br />XMLs inválidos</div>
+              <div><b style={{ fontSize: '24px' }}>{resultadoImportacao.ignoradas}</b><br />Arquivos ignorados</div>
+            </div>
+
+            {resultadoImportacao.erros.length > 0 && (
+              <div style={{ marginTop: '20px' }}>
+                <h3>Observações</h3>
+                <ul>
+                  {resultadoImportacao.erros.map((mensagem, indice) => (
+                    <li key={indice} style={{ marginBottom: '7px' }}>{mensagem}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
+        </div>
+      </div>
+    )
+  }
+
+  // MÓDULO USUÁRIOS
+  if (moduloAtual === 'usuarios') {
+    return (
+      <div style={{
+        minHeight: '100vh',
+        backgroundColor: '#f4f6f8',
+        padding: '30px',
+        fontFamily: 'Arial'
+      }}>
+
+        <button
+          onClick={() => setModuloAtual('inicio')}
+          style={estiloBotaoVoltar}
+        >
+          ← Voltar ao painel
+        </button>
+
+        <h1>Usuários</h1>
+
+        <p>
+          Gerenciamento de usuários e permissões.
+        </p>
+
+        <p>
+          Este módulo será implementado posteriormente.
+        </p>
+
+      </div>
+    )
+  }
+
+  return (
+  <div
+    style={{
+      minHeight: '100vh',
+      backgroundColor: '#f4f6f8',
+      padding: '5px',
+      display: 'flex',
+      flexDirection: 'column',
+      alignItems: 'center',
+      fontFamily: 'Arial'
+    }}
+  >
+    <div
+      style={{
+        width: '100%',
+        maxWidth: '1200px',
+        textAlign: 'left',
+        marginBottom: '10px'
       }}
     >
-      <div
-        style={{
-          maxWidth: '1200px',
-          margin: '0 auto',
-          paddingTop: '0px',
-          textAlign: 'center'
-        }}
+      <button
+        onClick={() => setModuloAtual('inicio')}
+        style={estiloBotaoVoltar}
       >
+        ← Voltar ao painel
+      </button>
+    </div>
 
+    <div
+      style={{
+        maxWidth: '1200px',
+        margin: '0 auto',
+        paddingTop: '0px',
+        textAlign: 'center'
+      }}
+    >
         <img
           src={logo}
           alt="Logo"
@@ -1077,5 +2023,15 @@ alignItems: 'center',
     </div>
   )
 }
-
+const estiloBotaoVoltar = {
+  padding: '10px 18px',
+  backgroundColor: '#007bff',
+  color: '#fff',
+  border: 'none',
+  borderRadius: '8px',
+  cursor: 'pointer',
+  fontSize: '15px',
+  fontWeight: 'bold',
+  marginBottom: '20px'
+}
 export default App
